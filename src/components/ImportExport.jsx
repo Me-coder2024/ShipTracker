@@ -6,6 +6,7 @@ import {
   AlertTriangle, ArrowRight, Loader2, X
 } from 'lucide-react';
 import { supabase } from '../utils/supabaseClient';
+import { parseLogisticsSheet } from '../utils/excelParser';
 
 export default function ImportExport({ onImportSuccess, shipments }) {
   const [importing, setImporting] = useState(false);
@@ -26,27 +27,6 @@ export default function ImportExport({ onImportSuccess, shipments }) {
     'Actual Delivery Date'
   ];
 
-  // Helper: Format Date for SQL (YYYY-MM-DD)
-  const parseExcelDate = (val) => {
-    if (!val) return null;
-    
-    // Check if it is a serial number date from Excel
-    if (typeof val === 'number') {
-      const date = new Date((val - 25569) * 86400 * 1000);
-      return date.toISOString().split('T')[0];
-    }
-    
-    try {
-      const d = new Date(val);
-      if (!isNaN(d.getTime())) {
-        return d.toISOString().split('T')[0];
-      }
-    } catch (e) {
-      console.warn("Date parse error", e);
-    }
-    return null;
-  };
-
   // Convert files to JSON
   const handleFileChange = (e) => {
     const file = e.target.files[0];
@@ -59,66 +39,18 @@ export default function ImportExport({ onImportSuccess, shipments }) {
     const fileExtension = file.name.split('.').pop().toLowerCase();
 
     const parseResults = (rawRows) => {
-      if (rawRows.length === 0) {
+      if (!rawRows || rawRows.length === 0) {
         setErrorMsg('The uploaded file is empty.');
         setImporting(false);
         return;
       }
 
-      // Dynamic header mapping
-      const mapped = rawRows.map(row => {
-        // Map flexible key matches
-        const getValue = (keys) => {
-          for (let k of keys) {
-            // Find key in case-insensitive way
-            const foundKey = Object.keys(row).find(rk => rk.toLowerCase().replace(/\s/g, '') === k.toLowerCase().replace(/\s/g, ''));
-            if (foundKey !== undefined) return row[foundKey];
-          }
-          return null;
-        };
-
-        // Standard lead time calculations fallback if expected delivery date is missing
-        const reqDate = parseExcelDate(getValue(['requestdate', 'reqdate', 'orderdate']));
-        const shipMode = getValue(['mode', 'shippingmode']) || 'Air';
-        
-        let leadDays = 5;
-        if (shipMode === 'Sea') leadDays = 30;
-        if (shipMode === 'Road') leadDays = 10;
-
-        let expectedDate = parseExcelDate(getValue(['expecteddeliverydate', 'expecteddate', 'planneddeliverydate']));
-        if (!expectedDate && reqDate) {
-          const reqD = new Date(reqDate);
-          reqD.setDate(reqD.getDate() + leadDays);
-          expectedDate = reqD.toISOString().split('T')[0];
-        }
-
-        return {
-          po_number: String(getValue(['ponumber', 'po#', 'po']) || 'PO-TEMP'),
-          supplier_name: String(getValue(['suppliername', 'supplier']) || 'Unknown Supplier'),
-          item_description: String(getValue(['itemdescription', 'description', 'items']) || 'No Description'),
-          mode: ['Air', 'Sea', 'Road'].includes(shipMode) ? shipMode : 'Air',
-          incoterms: String(getValue(['incoterms', 'incoterm']) || 'EXW'),
-          request_date: reqDate || new Date().toISOString().split('T')[0],
-          origin_country: String(getValue(['origincountry', 'origin', 'country']) || 'Germany'),
-          destination_country: String(getValue(['destinationcountry', 'destination', 'destcountry']) || 'India'),
-          port_of_loading: getValue(['portofloading', 'loadingport', 'pol']),
-          port_of_destination: getValue(['portofdestination', 'destinationport', 'pod']),
-          gross_weight: parseFloat(getValue(['grossweight', 'weight', 'weightkg']) || 0),
-          quantity: parseFloat(getValue(['quantity', 'qty']) || 0),
-          sea_freight: parseFloat(getValue(['seafreight', 'sea']) || 0),
-          air_freight: parseFloat(getValue(['airfreight', 'air']) || 0),
-          exw_charges: parseFloat(getValue(['exwcharges', 'exw']) || 0),
-          local_charges: parseFloat(getValue(['localcharges', 'local']) || 0),
-          cha_charges: parseFloat(getValue(['chacharges', 'cha']) || 0),
-          transport_charges: parseFloat(getValue(['transportcharges', 'transport']) || 0),
-          freight_forwarding_charges: parseFloat(getValue(['freightforwardingcharges', 'freightforwarding', 'forwarding']) || 0),
-          status: String(getValue(['status', 'shipmentstatus']) || 'Order Placed'),
-          expected_delivery_date: expectedDate,
-          vessel_departed_date: parseExcelDate(getValue(['vesseldeparteddate', 'departeddate'])),
-          vessel_arrival_date: parseExcelDate(getValue(['vesselarrivaldate', 'arrivaldate'])),
-          shipment_received_factory_date: parseExcelDate(getValue(['actualdeliverydate', 'deliverydate', 'shipmentreceivedatfactorydate'])),
-        };
-      });
+      const mapped = parseLogisticsSheet(rawRows);
+      if (mapped.length === 0) {
+        setErrorMsg('No valid shipment records could be extracted from the file.');
+        setImporting(false);
+        return;
+      }
 
       setPreviewData(mapped);
       setShowPreviewModal(true);

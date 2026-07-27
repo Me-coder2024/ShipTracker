@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS public.shipments (
     supplier_name TEXT NOT NULL,
     po_number TEXT NOT NULL,
     item_description TEXT NOT NULL,
-    mode TEXT NOT NULL CHECK (mode IN ('Air', 'Sea', 'Road')),
+    mode TEXT NOT NULL CHECK (mode IN ('Air', 'Sea', 'Road', 'Land')),
     incoterms TEXT NOT NULL,
     request_date DATE NOT NULL,
     origin_country TEXT NOT NULL,

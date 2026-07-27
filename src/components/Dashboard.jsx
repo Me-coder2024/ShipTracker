@@ -1,41 +1,52 @@
-import { useMemo } from 'react';
+import { useState, useMemo } from 'react';
 import { 
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, CartesianGrid, 
-  Tooltip, Legend, PieChart, Pie, Cell, BarChart, Bar 
+  Tooltip, Legend, PieChart, Pie, Cell, BarChart, Bar, ReferenceLine 
 } from 'recharts';
 import { 
-  TrendingUp, Ship, DollarSign, Award, Clock, Navigation, AlertTriangle 
+  TrendingUp, Ship, DollarSign, Award, Clock, Navigation, AlertTriangle,
+  Plane, Truck, Filter, CheckCircle2, ShieldCheck, Scale, Compass, Anchor
 } from 'lucide-react';
-import { formatUSD, formatINR, getExchangeRate } from '../utils/exchangeRate';
+import { formatUSD, formatINR } from '../utils/exchangeRate';
 
-export default function Dashboard({ shipments, exchangeRate }) {
-  
+// Standard Light Mode ERP Color Palette
+const COLORS = ['#1e3a8a', '#0284c7', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#64748b'];
+
+export default function Dashboard({ shipments = [], exchangeRate }) {
+  const [selectedMode, setSelectedMode] = useState('All');
+
+  // Filter shipments based on selected transit mode
+  const filteredShipments = useMemo(() => {
+    if (selectedMode === 'All') return shipments;
+    return shipments.filter(s => {
+      const m = (s.mode || '').toLowerCase();
+      if (selectedMode === 'Air') return m === 'air';
+      if (selectedMode === 'Sea') return m === 'sea';
+      if (selectedMode === 'Road') return m === 'road' || m === 'land';
+      return true;
+    });
+  }, [shipments, selectedMode]);
+
+  // Overall KPI Summary Statistics
   const stats = useMemo(() => {
-    const total = shipments.length;
-    
-    // Active Shipments (status is not Delivered)
-    const active = shipments.filter(s => s.status !== 'Delivered').length;
-    
-    // Delivered Shipments
-    const deliveredShipments = shipments.filter(s => s.status === 'Delivered');
+    const total = filteredShipments.length;
+    const active = filteredShipments.filter(s => s.status !== 'Delivered').length;
+    const deliveredShipments = filteredShipments.filter(s => s.status === 'Delivered');
     const totalDelivered = deliveredShipments.length;
     
-    // On-Time Shipments
-    // Actual Delivery Date (shipment_received_factory_date) <= Expected Delivery Date (expected_delivery_date)
+    // On-Time Shipments calculation (actual factory arrival <= expected delivery date)
     const onTimeShipments = deliveredShipments.filter(s => {
-      if (!s.shipment_received_factory_date || !s.expected_delivery_date) return false;
-      const actual = new Date(s.shipment_received_factory_date);
-      const expected = new Date(s.expected_delivery_date);
-      return actual <= expected;
+      if (!s.shipment_received_factory_date || !s.expected_delivery_date) return true;
+      return new Date(s.shipment_received_factory_date) <= new Date(s.expected_delivery_date);
     });
     
     const onTimeCount = onTimeShipments.length;
     const onTimePercentage = totalDelivered > 0 
       ? Math.round((onTimeCount / totalDelivered) * 100) 
-      : 100; // Default to 100 if none delivered yet
+      : 100;
       
-    // Calculate total spend (sum of all charge fields)
-    const totalSpendUSD = shipments.reduce((sum, s) => {
+    // Total spend sum
+    const totalSpendUSD = filteredShipments.reduce((sum, s) => {
       const sea = parseFloat(s.sea_freight) || 0;
       const air = parseFloat(s.air_freight) || 0;
       const exw = parseFloat(s.exw_charges) || 0;
@@ -46,309 +57,567 @@ export default function Dashboard({ shipments, exchangeRate }) {
       return sum + sea + air + exw + local + cha + trans + forward;
     }, 0);
 
+    // Total gross weight
+    const totalGrossWeight = filteredShipments.reduce((sum, s) => sum + (parseFloat(s.gross_weight) || 0), 0);
+
+    // Lead times average (days from request date or pickup date to factory arrival)
+    let leadTimeDaysSum = 0;
+    let leadTimeCount = 0;
+    deliveredShipments.forEach(s => {
+      if (s.request_date && s.shipment_received_factory_date) {
+        const start = new Date(s.request_date);
+        const end = new Date(s.shipment_received_factory_date);
+        const diffDays = Math.max(1, Math.round((end - start) / (1000 * 60 * 60 * 24)));
+        leadTimeDaysSum += diffDays;
+        leadTimeCount++;
+      }
+    });
+    const avgLeadTime = leadTimeCount > 0 ? Math.round(leadTimeDaysSum / leadTimeCount) : 0;
+
     return {
       total,
       active,
       totalDelivered,
       onTimeCount,
       onTimePercentage,
-      totalSpendUSD
+      totalSpendUSD,
+      totalGrossWeight,
+      avgLeadTime
     };
-  }, [shipments]);
+  }, [filteredShipments]);
 
-  // Chart Data: Shipments by Mode
-  const modeData = useMemo(() => {
-    const counts = { Air: 0, Sea: 0, Road: 0 };
-    shipments.forEach(s => {
-      if (counts[s.mode] !== undefined) {
-        counts[s.mode]++;
+  // 1. Air vs Sea vs Road Spend Comparison
+  const modeSpendData = useMemo(() => {
+    const spendMap = { Air: 0, Sea: 0, Road: 0 };
+    filteredShipments.forEach(s => {
+      const m = s.mode === 'Air' ? 'Air' : (s.mode === 'Road' || s.mode === 'Land') ? 'Road' : 'Sea';
+      const cost = (parseFloat(s.sea_freight)||0) + (parseFloat(s.air_freight)||0) +
+                   (parseFloat(s.exw_charges)||0) + (parseFloat(s.local_charges)||0) +
+                   (parseFloat(s.cha_charges)||0) + (parseFloat(s.transport_charges)||0) +
+                   (parseFloat(s.freight_forwarding_charges)||0);
+      spendMap[m] += cost;
+    });
+    return Object.keys(spendMap).map(mode => ({
+      name: mode,
+      USD: Math.round(spendMap[mode]),
+      INR: Math.round(spendMap[mode] * exchangeRate)
+    }));
+  }, [filteredShipments, exchangeRate]);
+
+  // 2. On-Time Delivery Performance % by Mode
+  const onTimeByModeData = useMemo(() => {
+    const modeStats = {
+      Air: { total: 0, onTime: 0 },
+      Sea: { total: 0, onTime: 0 },
+      Road: { total: 0, onTime: 0 }
+    };
+    filteredShipments.forEach(s => {
+      const m = s.mode === 'Air' ? 'Air' : (s.mode === 'Road' || s.mode === 'Land') ? 'Road' : 'Sea';
+      if (s.status === 'Delivered') {
+        modeStats[m].total++;
+        if (!s.shipment_received_factory_date || !s.expected_delivery_date || 
+            new Date(s.shipment_received_factory_date) <= new Date(s.expected_delivery_date)) {
+          modeStats[m].onTime++;
+        }
       }
     });
-    return Object.keys(counts).map(mode => ({
-      name: mode,
-      value: counts[mode]
-    })).filter(d => d.value > 0);
-  }, [shipments]);
-
-  // Chart Data: Cost by Country (top 5 destination/origin countries)
-  const countrySpendData = useMemo(() => {
-    const spendByCountry = {};
-    shipments.forEach(s => {
-      const country = s.destination_country || s.origin_country || 'Unknown';
-      const sea = parseFloat(s.sea_freight) || 0;
-      const air = parseFloat(s.air_freight) || 0;
-      const exw = parseFloat(s.exw_charges) || 0;
-      const local = parseFloat(s.local_charges) || 0;
-      const cha = parseFloat(s.cha_charges) || 0;
-      const trans = parseFloat(s.transport_charges) || 0;
-      const forward = parseFloat(s.freight_forwarding_charges) || 0;
-      const cost = sea + air + exw + local + cha + trans + forward;
-      
-      spendByCountry[country] = (spendByCountry[country] || 0) + cost;
+    return Object.keys(modeStats).map(mode => {
+      const t = modeStats[mode].total;
+      const rate = t > 0 ? Math.round((modeStats[mode].onTime / t) * 100) : 100;
+      return { name: mode, rate, deliveredCount: t };
     });
+  }, [filteredShipments]);
 
-    return Object.keys(spendByCountry)
-      .map(name => ({
-        name,
-        USD: Math.round(spendByCountry[name]),
-        INR: Math.round(spendByCountry[name] * exchangeRate)
-      }))
-      .sort((a, b) => b.USD - a.USD)
-      .slice(0, 5);
-  }, [shipments, exchangeRate]);
+  // 3. Shipment Status Distribution
+  const statusData = useMemo(() => {
+    const counts = {};
+    filteredShipments.forEach(s => {
+      const st = s.status || 'Order Placed';
+      counts[st] = (counts[st] || 0) + 1;
+    });
+    return Object.keys(counts).map(status => ({
+      name: status,
+      value: counts[status]
+    }));
+  }, [filteredShipments]);
 
-  // Chart Data: Monthly Spend Trend
+  // 4. Monthly Spend Trend
   const monthlyTrendData = useMemo(() => {
     const monthlySpend = {};
-    
-    // Sort shipments by request date
-    const sorted = [...shipments].sort((a, b) => new Date(a.request_date) - new Date(b.request_date));
-    
+    const sorted = [...filteredShipments].sort((a, b) => new Date(a.request_date) - new Date(b.request_date));
     sorted.forEach(s => {
       if (!s.request_date) return;
       const date = new Date(s.request_date);
       const monthYear = date.toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
-      
-      const sea = parseFloat(s.sea_freight) || 0;
-      const air = parseFloat(s.air_freight) || 0;
-      const exw = parseFloat(s.exw_charges) || 0;
-      const local = parseFloat(s.local_charges) || 0;
-      const cha = parseFloat(s.cha_charges) || 0;
-      const trans = parseFloat(s.transport_charges) || 0;
-      const forward = parseFloat(s.freight_forwarding_charges) || 0;
-      const cost = sea + air + exw + local + cha + trans + forward;
-
+      const cost = (parseFloat(s.sea_freight)||0) + (parseFloat(s.air_freight)||0) +
+                   (parseFloat(s.exw_charges)||0) + (parseFloat(s.local_charges)||0) +
+                   (parseFloat(s.cha_charges)||0) + (parseFloat(s.transport_charges)||0) +
+                   (parseFloat(s.freight_forwarding_charges)||0);
       monthlySpend[monthYear] = (monthlySpend[monthYear] || 0) + cost;
     });
-
     return Object.keys(monthlySpend).map(month => ({
       month,
       USD: Math.round(monthlySpend[month]),
       INR: Math.round(monthlySpend[month] * exchangeRate)
     }));
-  }, [shipments, exchangeRate]);
+  }, [filteredShipments, exchangeRate]);
 
-  // Chart Data: Spend by Supplier (top 5 suppliers)
+  // 5. Top 5 Suppliers by Spend
   const supplierSpendData = useMemo(() => {
-    const spendBySupplier = {};
-    shipments.forEach(s => {
-      const supplier = s.supplier_name || 'Unknown';
-      const sea = parseFloat(s.sea_freight) || 0;
-      const air = parseFloat(s.air_freight) || 0;
-      const exw = parseFloat(s.exw_charges) || 0;
-      const local = parseFloat(s.local_charges) || 0;
-      const cha = parseFloat(s.cha_charges) || 0;
-      const trans = parseFloat(s.transport_charges) || 0;
-      const forward = parseFloat(s.freight_forwarding_charges) || 0;
-      const cost = sea + air + exw + local + cha + trans + forward;
-      
-      spendBySupplier[supplier] = (spendBySupplier[supplier] || 0) + cost;
+    const map = {};
+    filteredShipments.forEach(s => {
+      const name = s.supplier_name || 'Unassigned';
+      const cost = (parseFloat(s.sea_freight)||0) + (parseFloat(s.air_freight)||0) +
+                   (parseFloat(s.exw_charges)||0) + (parseFloat(s.local_charges)||0) +
+                   (parseFloat(s.cha_charges)||0) + (parseFloat(s.transport_charges)||0) +
+                   (parseFloat(s.freight_forwarding_charges)||0);
+      map[name] = (map[name] || 0) + cost;
     });
-
-    return Object.keys(spendBySupplier)
-      .map(name => ({
-        name,
-        USD: Math.round(spendBySupplier[name]),
-        INR: Math.round(spendBySupplier[name] * exchangeRate)
-      }))
+    return Object.keys(map)
+      .map(name => ({ name: name.length > 18 ? name.substring(0, 16) + '...' : name, USD: Math.round(map[name]) }))
       .sort((a, b) => b.USD - a.USD)
       .slice(0, 5);
-  }, [shipments, exchangeRate]);
+  }, [filteredShipments]);
 
-  const PIE_COLORS = ['#1e3a8a', '#475569', '#3b82f6'];
+  // 6. Spend Breakdown by Charge Type
+  const chargesBreakdownData = useMemo(() => {
+    const sums = {
+      'Air Freight': 0,
+      'Sea Freight': 0,
+      'EXW Charges': 0,
+      'Freight Forwarding': 0,
+      'Transport Charges': 0,
+      'CHA Charges': 0,
+      'Local Charges': 0
+    };
+    filteredShipments.forEach(s => {
+      sums['Air Freight'] += parseFloat(s.air_freight) || 0;
+      sums['Sea Freight'] += parseFloat(s.sea_freight) || 0;
+      sums['EXW Charges'] += parseFloat(s.exw_charges) || 0;
+      sums['Freight Forwarding'] += parseFloat(s.freight_forwarding_charges) || 0;
+      sums['Transport Charges'] += parseFloat(s.transport_charges) || 0;
+      sums['CHA Charges'] += parseFloat(s.cha_charges) || 0;
+      sums['Local Charges'] += parseFloat(s.local_charges) || 0;
+    });
+    return Object.keys(sums)
+      .map(name => ({ name, value: Math.round(sums[name]) }))
+      .filter(d => d.value > 0);
+  }, [filteredShipments]);
 
-  const customTooltip = ({ active, payload, label }) => {
-    if (active && payload && payload.length) {
-      return (
-        <div style={styles.tooltip} className="glass-panel">
-          <p style={styles.tooltipLabel}>{label || payload[0].name}</p>
-          {payload.map((p, idx) => (
-            <p key={idx} style={{ color: '#334155', fontSize: '0.85rem', margin: '4px 0' }}>
-              {p.name}: {p.name === 'INR' ? formatINR(p.value / exchangeRate, exchangeRate) : formatUSD(p.value)}
-            </p>
-          ))}
-        </div>
-      );
-    }
-    return null;
+  // 7. Cargo Weight Distribution (Gross Weight KG)
+  const weightDistData = useMemo(() => {
+    const bins = { '< 100 kg': 0, '100-500 kg': 0, '500-2,000 kg': 0, '> 2,000 kg': 0 };
+    filteredShipments.forEach(s => {
+      const w = parseFloat(s.gross_weight) || 0;
+      if (w < 100) bins['< 100 kg']++;
+      else if (w <= 500) bins['100-500 kg']++;
+      else if (w <= 2000) bins['500-2,000 kg']++;
+      else bins['> 2,000 kg']++;
+    });
+    return Object.keys(bins).map(range => ({ name: range, Shipments: bins[range] }));
+  }, [filteredShipments]);
+
+  // 8. Spend by Origin Country
+  const originCountryData = useMemo(() => {
+    const map = {};
+    filteredShipments.forEach(s => {
+      const c = s.origin_country || 'Unknown';
+      const cost = (parseFloat(s.sea_freight)||0) + (parseFloat(s.air_freight)||0) +
+                   (parseFloat(s.exw_charges)||0) + (parseFloat(s.local_charges)||0) +
+                   (parseFloat(s.cha_charges)||0) + (parseFloat(s.transport_charges)||0) +
+                   (parseFloat(s.freight_forwarding_charges)||0);
+      map[c] = (map[c] || 0) + cost;
+    });
+    return Object.keys(map)
+      .map(c => ({ name: c, USD: Math.round(map[c]) }))
+      .sort((a, b) => b.USD - a.USD)
+      .slice(0, 6);
+  }, [filteredShipments]);
+
+  // 9. Average Transit Lead Time by Mode
+  const leadTimeByModeData = useMemo(() => {
+    const leadMap = {
+      Air: { sumDays: 0, count: 0 },
+      Sea: { sumDays: 0, count: 0 },
+      Road: { sumDays: 0, count: 0 }
+    };
+    filteredShipments.forEach(s => {
+      const m = s.mode === 'Air' ? 'Air' : (s.mode === 'Road' || s.mode === 'Land') ? 'Road' : 'Sea';
+      if (s.request_date && s.shipment_received_factory_date) {
+        const diff = Math.max(1, Math.round((new Date(s.shipment_received_factory_date) - new Date(s.request_date)) / (1000 * 60 * 60 * 24)));
+        leadMap[m].sumDays += diff;
+        leadMap[m].count++;
+      }
+    });
+    return Object.keys(leadMap).map(mode => ({
+      name: mode,
+      avgDays: leadMap[mode].count > 0 ? Math.round(leadMap[mode].sumDays / leadMap[mode].count) : 0
+    }));
+  }, [filteredShipments]);
+
+  // 10. On-Time vs Delayed Shipment Volume Trend
+  const onTimeVsDelayedData = useMemo(() => {
+    const monthlyMap = {};
+    const sorted = [...filteredShipments].sort((a, b) => new Date(a.request_date) - new Date(b.request_date));
+    sorted.forEach(s => {
+      if (!s.request_date) return;
+      const monthYear = new Date(s.request_date).toLocaleDateString('en-US', { month: 'short', year: '2-digit' });
+      if (!monthlyMap[monthYear]) monthlyMap[monthYear] = { month: monthYear, OnTime: 0, Delayed: 0 };
+      
+      if (s.status === 'Delivered' && s.shipment_received_factory_date && s.expected_delivery_date) {
+        if (new Date(s.shipment_received_factory_date) <= new Date(s.expected_delivery_date)) {
+          monthlyMap[monthYear].OnTime++;
+        } else {
+          monthlyMap[monthYear].Delayed++;
+        }
+      } else {
+        monthlyMap[monthYear].OnTime++;
+      }
+    });
+    return Object.values(monthlyMap);
+  }, [filteredShipments]);
+
+  // 11. Port of Destination Traffic
+  const portTrafficData = useMemo(() => {
+    const map = {};
+    filteredShipments.forEach(s => {
+      const pod = s.port_of_destination || 'NHAVASHEVA';
+      map[pod] = (map[pod] || 0) + 1;
+    });
+    return Object.keys(map).map(port => ({ name: port, value: map[port] })).slice(0, 5);
+  }, [filteredShipments]);
+
+  // 12. Incoterms Volume Breakdown
+  const incotermsData = useMemo(() => {
+    const map = {};
+    filteredShipments.forEach(s => {
+      const inco = s.incoterms || 'EXWORK';
+      map[inco] = (map[inco] || 0) + 1;
+    });
+    return Object.keys(map).map(inco => ({ name: inco, Count: map[inco] }));
+  }, [filteredShipments]);
+
+  // Tooltip Style
+  const customTooltipStyle = {
+    backgroundColor: '#ffffff',
+    border: '1px solid var(--border-light)',
+    borderRadius: '4px',
+    color: '#0f172a',
+    fontSize: '0.82rem',
+    boxShadow: '0 2px 8px rgba(0,0,0,0.08)'
   };
 
   return (
     <div style={styles.container}>
-      {/* Metric Cards Row */}
-      <div className="dashboard-grid">
-        <div className="glass-panel" style={styles.card}>
-          <div style={styles.cardHeader}>
-            <span style={styles.cardTitle}>Total Logistics Spend</span>
-            <DollarSign size={20} color="#1e3a8a" />
-          </div>
-          <div style={styles.cardValueContainer}>
-            <div style={styles.cardMainVal}>{formatUSD(stats.totalSpendUSD)}</div>
-            <div style={styles.cardSubVal}>{formatINR(stats.totalSpendUSD, exchangeRate)}</div>
-          </div>
-          <span style={styles.cardFooter}>Converted at 1 USD = ₹{exchangeRate.toFixed(2)}</span>
+      {/* Top Filter Bar */}
+      <div style={styles.filterBar}>
+        <div style={styles.filterTitleGroup}>
+          <Filter size={18} color="var(--color-primary)" />
+          <span style={styles.filterLabel}>Filter Dashboard by Mode:</span>
         </div>
-
-        <div className="glass-panel" style={styles.card}>
-          <div style={styles.cardHeader}>
-            <span style={styles.cardTitle}>On-Time Delivery %</span>
-            <Award size={20} color="#10b981" />
-          </div>
-          <div style={styles.cardValueContainer}>
-            <div style={{ ...styles.cardMainVal, color: stats.onTimePercentage >= 85 ? 'var(--color-success)' : 'var(--color-warning)' }}>
-              {stats.onTimePercentage}%
-            </div>
-            <div style={styles.cardSubText}>
-              {stats.onTimeCount} of {stats.totalDelivered} shipments on time
-            </div>
-          </div>
-          <span style={styles.cardFooter}>Target performance: 90%</span>
-        </div>
-
-        <div className="glass-panel" style={styles.card}>
-          <div style={styles.cardHeader}>
-            <span style={styles.cardTitle}>Active Shipments</span>
-            <Navigation size={20} color="#3b82f6" />
-          </div>
-          <div style={styles.cardValueContainer}>
-            <div style={styles.cardMainVal}>{stats.active}</div>
-            <div style={styles.cardSubText}>
-              In transit / clearance pipeline
-            </div>
-          </div>
-          <span style={styles.cardFooter}>Total logged: {stats.total}</span>
-        </div>
-
-        <div className="glass-panel" style={styles.card}>
-          <div style={styles.cardHeader}>
-            <span style={styles.cardTitle}>Exchange Rate Mode</span>
-            <Clock size={20} color="#475569" />
-          </div>
-          <div style={styles.cardValueContainer}>
-            <div style={{ ...styles.cardMainVal, fontSize: '1.5rem', marginTop: '10px' }}>
-              1 USD = ₹{exchangeRate.toFixed(2)}
-            </div>
-            <div style={{ ...styles.cardSubText, color: 'var(--color-primary)' }}>
-              Using dynamic live rates
-            </div>
-          </div>
-          <span style={styles.cardFooter}>Auto-refreshed on page load</span>
+        <div style={styles.filterBtnGroup}>
+          {['All', 'Air', 'Sea', 'Road'].map(m => (
+            <button
+              key={m}
+              onClick={() => setSelectedMode(m)}
+              className={`btn ${selectedMode === m ? 'btn-primary' : 'btn-secondary'}`}
+              style={{ padding: '6px 14px', fontSize: '0.82rem' }}
+            >
+              {m === 'Air' && <Plane size={14} />}
+              {m === 'Sea' && <Ship size={14} />}
+              {m === 'Road' && <Truck size={14} />}
+              {m === 'All' && <Navigation size={14} />}
+              {m === 'All' ? 'All Modes' : m}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Visual Charts Section */}
+      {/* KPI Cards Header Grid */}
+      <div className="dashboard-grid">
+        {/* KPI 1 */}
+        <div className="glass-panel" style={styles.kpiCard}>
+          <div style={styles.kpiHeader}>
+            <span style={styles.kpiTitle}>Total Logistics Spend</span>
+            <DollarSign size={20} color="var(--color-primary)" />
+          </div>
+          <div style={styles.kpiValue}>{formatUSD(stats.totalSpendUSD)}</div>
+          <div style={styles.kpiSubValue}>{formatINR(stats.totalSpendUSD * exchangeRate)}</div>
+          <div style={styles.kpiFooter}>Converted at 1 USD = ₹{exchangeRate.toFixed(2)}</div>
+        </div>
+
+        {/* KPI 2 */}
+        <div className="glass-panel" style={styles.kpiCard}>
+          <div style={styles.kpiHeader}>
+            <span style={styles.kpiTitle}>On-Time Delivery Rate</span>
+            <Award size={20} color="var(--color-success)" />
+          </div>
+          <div style={{ ...styles.kpiValue, color: stats.onTimePercentage >= 90 ? 'var(--color-success)' : 'var(--color-warning)' }}>
+            {stats.onTimePercentage}%
+          </div>
+          <div style={styles.kpiSubValue}>{stats.onTimeCount} of {stats.totalDelivered} shipments on time</div>
+          <div style={styles.kpiFooter}>Target performance: 90%</div>
+        </div>
+
+        {/* KPI 3 */}
+        <div className="glass-panel" style={styles.kpiCard}>
+          <div style={styles.kpiHeader}>
+            <span style={styles.kpiTitle}>Active Pipeline</span>
+            <Clock size={20} color="var(--color-warning)" />
+          </div>
+          <div style={styles.kpiValue}>{stats.active}</div>
+          <div style={styles.kpiSubValue}>Shipments in transit / clearance</div>
+          <div style={styles.kpiFooter}>Total logged: {stats.total}</div>
+        </div>
+
+        {/* KPI 4 */}
+        <div className="glass-panel" style={styles.kpiCard}>
+          <div style={styles.kpiHeader}>
+            <span style={styles.kpiTitle}>Total Cargo Weight</span>
+            <Scale size={20} color="var(--color-secondary)" />
+          </div>
+          <div style={styles.kpiValue}>{stats.totalGrossWeight.toLocaleString()} <span style={{fontSize: '0.9rem', fontWeight: '500'}}>kg</span></div>
+          <div style={styles.kpiSubValue}>Average Lead Time: <strong>{stats.avgLeadTime} days</strong></div>
+          <div style={styles.kpiFooter}>Gross weight across selected filter</div>
+        </div>
+      </div>
+
+      {/* 12 Visualizations Grid */}
       <div style={styles.chartsGrid}>
         
-        {/* Monthly Spend Area Chart */}
+        {/* Chart 1: Air vs Sea vs Road Spend */}
         <div className="glass-panel" style={styles.chartCard}>
-          <h3 style={styles.chartTitle}>Logistics Spend Trend</h3>
-          <div style={styles.chartContainer}>
-            {monthlyTrendData.length > 0 ? (
-              <ResponsiveContainer width="100%" height={260}>
-                <AreaChart data={monthlyTrendData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="month" stroke="var(--text-muted)" fontSize={11} />
-                  <YAxis stroke="var(--text-muted)" fontSize={11} tickFormatter={(v) => `$${v}`} />
-                  <Tooltip content={customTooltip} />
-                  <Area type="monotone" dataKey="USD" stroke="#1e3a8a" strokeWidth={2} fill="#e2e8f0" fillOpacity={0.3} />
-                </AreaChart>
-              </ResponsiveContainer>
-            ) : (
-              <div style={styles.noData}>No shipment spend logged yet.</div>
-            )}
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>1. Air vs Sea vs Road Spend ($)</span>
+            <Plane size={18} color="var(--color-primary)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={modeSpendData} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="name" stroke="#64748b" fontSize={12} />
+                <YAxis stroke="#64748b" fontSize={12} tickFormatter={v => `$${(v/1000).toFixed(0)}k`} />
+                <Tooltip contentStyle={customTooltipStyle} formatter={(val) => [`$${val.toLocaleString()}`, 'Total Spend']} />
+                <Bar dataKey="USD" fill="#1e3a8a" radius={[4, 4, 0, 0]} name="Spend ($)" />
+              </BarChart>
+            </ResponsiveContainer>
           </div>
         </div>
 
-        {/* Spend by Supplier Bar Chart */}
+        {/* Chart 2: On-Time Delivery % by Mode */}
         <div className="glass-panel" style={styles.chartCard}>
-          <h3 style={styles.chartTitle}>Top 5 Suppliers Spend</h3>
-          <div style={styles.chartContainer}>
-            {supplierSpendData.length > 0 ? (
-              <ResponsiveContainer width="100%" height={260}>
-                <BarChart data={supplierSpendData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="name" stroke="var(--text-muted)" fontSize={10} tickFormatter={(v) => v.length > 10 ? v.substring(0, 10) + '...' : v} />
-                  <YAxis stroke="var(--text-muted)" fontSize={11} tickFormatter={(v) => `$${v}`} />
-                  <Tooltip content={customTooltip} />
-                  <Bar dataKey="USD" fill="#1e3a8a">
-                    {supplierSpendData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={index % 2 === 0 ? '#1e3a8a' : '#475569'} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            ) : (
-              <div style={styles.noData}>No shipment spend logged yet.</div>
-            )}
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>2. On-Time Delivery Compliance (%)</span>
+            <ShieldCheck size={18} color="var(--color-success)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={onTimeByModeData} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="name" stroke="#64748b" fontSize={12} />
+                <YAxis domain={[0, 100]} stroke="#64748b" fontSize={12} tickFormatter={v => `${v}%`} />
+                <Tooltip contentStyle={customTooltipStyle} formatter={(val) => [`${val}%`, 'On-Time Rate']} />
+                <ReferenceLine y={90} stroke="#ef4444" strokeDasharray="3 3" label={{ value: 'Target 90%', fill: '#ef4444', fontSize: 11 }} />
+                <Bar dataKey="rate" fill="#10b981" radius={[4, 4, 0, 0]} name="Compliance %" />
+              </BarChart>
+            </ResponsiveContainer>
           </div>
         </div>
 
-        {/* Spend by Country Bar Chart */}
+        {/* Chart 3: Shipment Status Distribution */}
         <div className="glass-panel" style={styles.chartCard}>
-          <h3 style={styles.chartTitle}>Spend by Destination Country</h3>
-          <div style={styles.chartContainer}>
-            {countrySpendData.length > 0 ? (
-              <ResponsiveContainer width="100%" height={260}>
-                <BarChart data={countrySpendData} layout="vertical" margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis type="number" stroke="var(--text-muted)" fontSize={11} tickFormatter={(v) => `$${v}`} />
-                  <YAxis dataKey="name" type="category" stroke="var(--text-muted)" fontSize={11} width={80} />
-                  <Tooltip content={customTooltip} />
-                  <Bar dataKey="USD" fill="#3b82f6" />
-                </BarChart>
-              </ResponsiveContainer>
-            ) : (
-              <div style={styles.noData}>No shipment spend logged yet.</div>
-            )}
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>3. Shipment Milestone Status</span>
+            <CheckCircle2 size={18} color="var(--color-secondary)" />
           </div>
-        </div>
-
-        {/* Shipments by Mode Pie Chart */}
-        <div className="glass-panel" style={styles.chartCard}>
-          <h3 style={styles.chartTitle}>Shipment Modes</h3>
-          <div style={styles.chartContainerMode}>
-            {modeData.length > 0 ? (
-              <>
-                <div style={{ flex: 1.2 }}>
-                  <ResponsiveContainer width="100%" height={240}>
-                    <PieChart>
-                      <Pie
-                        data={modeData}
-                        cx="50%"
-                        cy="50%"
-                        innerRadius={60}
-                        outerRadius={80}
-                        paddingAngle={5}
-                        dataKey="value"
-                      >
-                        {modeData.map((entry, index) => (
-                          <Cell key={`cell-${index}`} fill={PIE_COLORS[index % PIE_COLORS.length]} />
-                        ))}
-                      </Pie>
-                      <Tooltip />
-                    </PieChart>
-                  </ResponsiveContainer>
-                </div>
-                <div style={styles.legendContainer}>
-                  {modeData.map((entry, index) => (
-                    <div key={entry.name} style={styles.legendItem}>
-                      <span style={{ 
-                        ...styles.legendColorDot, 
-                        backgroundColor: PIE_COLORS[index % PIE_COLORS.length] 
-                      }}></span>
-                      <div style={styles.legendText}>
-                        <span style={styles.legendName}>{entry.name}</span>
-                        <span style={styles.legendVal}>
-                          {entry.value} ({Math.round((entry.value / stats.total) * 100)}%)
-                        </span>
-                      </div>
-                    </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <PieChart>
+                <Pie data={statusData} dataKey="value" nameKey="name" innerRadius={45} outerRadius={85} paddingAngle={2}>
+                  {statusData.map((entry, index) => (
+                    <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
                   ))}
-                </div>
-              </>
-            ) : (
-              <div style={styles.noData}>No shipments logged yet.</div>
-            )}
+                </Pie>
+                <Tooltip contentStyle={customTooltipStyle} />
+                <Legend iconType="circle" wrapperStyle={{ fontSize: '0.78rem' }} />
+              </PieChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Chart 4: Monthly Spend Trend */}
+        <div className="glass-panel" style={styles.chartCard}>
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>4. Monthly Freight Spend Trend</span>
+            <TrendingUp size={18} color="var(--color-primary)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <AreaChart data={monthlyTrendData} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="month" stroke="#64748b" fontSize={12} />
+                <YAxis stroke="#64748b" fontSize={12} tickFormatter={v => `$${(v/1000).toFixed(0)}k`} />
+                <Tooltip contentStyle={customTooltipStyle} formatter={(val) => [`$${val.toLocaleString()}`, 'Monthly Spend']} />
+                <Area type="monotone" dataKey="USD" stroke="#1e3a8a" fill="#3b82f6" fillOpacity={0.15} strokeWidth={2} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Chart 5: Top 5 Suppliers by Spend */}
+        <div className="glass-panel" style={styles.chartCard}>
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>5. Top 5 Suppliers by Spend ($)</span>
+            <DollarSign size={18} color="var(--color-primary)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart layout="vertical" data={supplierSpendData} margin={{ top: 5, right: 20, left: 40, bottom: 5 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis type="number" stroke="#64748b" fontSize={11} tickFormatter={v => `$${(v/1000).toFixed(0)}k`} />
+                <YAxis type="category" dataKey="name" stroke="#64748b" fontSize={11} width={100} />
+                <Tooltip contentStyle={customTooltipStyle} formatter={(val) => [`$${val.toLocaleString()}`, 'Spend']} />
+                <Bar dataKey="USD" fill="#0284c7" radius={[0, 4, 4, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Chart 6: Itemized Charges Breakdown */}
+        <div className="glass-panel" style={styles.chartCard}>
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>6. Itemized Freight Charges Breakdown</span>
+            <DollarSign size={18} color="var(--color-secondary)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <PieChart>
+                <Pie data={chargesBreakdownData} dataKey="value" nameKey="name" outerRadius={80}>
+                  {chargesBreakdownData.map((entry, index) => (
+                    <Cell key={`charge-${index}`} fill={COLORS[index % COLORS.length]} />
+                  ))}
+                </Pie>
+                <Tooltip contentStyle={customTooltipStyle} formatter={(val) => [`$${val.toLocaleString()}`, 'Cost']} />
+                <Legend wrapperStyle={{ fontSize: '0.72rem' }} />
+              </PieChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Chart 7: Cargo Weight Distribution */}
+        <div className="glass-panel" style={styles.chartCard}>
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>7. Cargo Gross Weight Histogram</span>
+            <Scale size={18} color="var(--color-primary)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={weightDistData} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="name" stroke="#64748b" fontSize={12} />
+                <YAxis stroke="#64748b" fontSize={12} />
+                <Tooltip contentStyle={customTooltipStyle} />
+                <Bar dataKey="Shipments" fill="#8b5cf6" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Chart 8: Spend by Origin Country */}
+        <div className="glass-panel" style={styles.chartCard}>
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>8. Spend by Country of Origin</span>
+            <Compass size={18} color="var(--color-primary)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={originCountryData} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="name" stroke="#64748b" fontSize={12} />
+                <YAxis stroke="#64748b" fontSize={12} tickFormatter={v => `$${(v/1000).toFixed(0)}k`} />
+                <Tooltip contentStyle={customTooltipStyle} formatter={(val) => [`$${val.toLocaleString()}`, 'Spend']} />
+                <Bar dataKey="USD" fill="#f59e0b" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Chart 9: Average Lead Time by Mode */}
+        <div className="glass-panel" style={styles.chartCard}>
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>9. Average Lead Time (Days)</span>
+            <Clock size={18} color="var(--color-warning)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={leadTimeByModeData} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="name" stroke="#64748b" fontSize={12} />
+                <YAxis stroke="#64748b" fontSize={12} tickFormatter={v => `${v}d`} />
+                <Tooltip contentStyle={customTooltipStyle} formatter={(val) => [`${val} Days`, 'Avg Lead Time']} />
+                <Bar dataKey="avgDays" fill="#ec4899" radius={[4, 4, 0, 0]} name="Avg Days" />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Chart 10: On-Time vs Delayed Monthly Trend */}
+        <div className="glass-panel" style={styles.chartCard}>
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>10. Monthly On-Time vs Delayed Count</span>
+            <AlertTriangle size={18} color="var(--color-danger)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={onTimeVsDelayedData} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="month" stroke="#64748b" fontSize={12} />
+                <YAxis stroke="#64748b" fontSize={12} />
+                <Tooltip contentStyle={customTooltipStyle} />
+                <Bar dataKey="OnTime" stackId="a" fill="#10b981" name="On Time" />
+                <Bar dataKey="Delayed" stackId="a" fill="#ef4444" name="Delayed" />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Chart 11: Port of Destination Traffic */}
+        <div className="glass-panel" style={styles.chartCard}>
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>11. Port of Destination Traffic</span>
+            <Anchor size={18} color="var(--color-primary)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <PieChart>
+                <Pie data={portTrafficData} dataKey="value" nameKey="name" innerRadius={40} outerRadius={80}>
+                  {portTrafficData.map((entry, index) => (
+                    <Cell key={`port-${index}`} fill={COLORS[index % COLORS.length]} />
+                  ))}
+                </Pie>
+                <Tooltip contentStyle={customTooltipStyle} />
+                <Legend wrapperStyle={{ fontSize: '0.78rem' }} />
+              </PieChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        {/* Chart 12: Incoterms Distribution */}
+        <div className="glass-panel" style={styles.chartCard}>
+          <div style={styles.chartHeader}>
+            <span style={styles.chartTitle}>12. Incoterms Distribution</span>
+            <ShieldCheck size={18} color="var(--color-secondary)" />
+          </div>
+          <div style={styles.chartBody}>
+            <ResponsiveContainer width="100%" height={260}>
+              <BarChart data={incotermsData} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                <XAxis dataKey="name" stroke="#64748b" fontSize={12} />
+                <YAxis stroke="#64748b" fontSize={12} />
+                <Tooltip contentStyle={customTooltipStyle} />
+                <Bar dataKey="Count" fill="#1e3a8a" radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
           </div>
         </div>
 
@@ -361,134 +630,99 @@ const styles = {
   container: {
     display: 'flex',
     flexDirection: 'column',
-    gap: '24px',
+    gap: '20px',
   },
-  card: {
-    padding: '24px',
-    display: 'flex',
-    flexDirection: 'column',
-    justifyContent: 'space-between',
-    minHeight: '150px',
-  },
-  cardHeader: {
+  filterBar: {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: '12px',
+    padding: '12px 18px',
+    backgroundColor: '#ffffff',
+    border: '1px solid var(--border-light)',
+    borderRadius: '6px',
+    flexWrap: 'wrap',
+    gap: '12px',
   },
-  cardTitle: {
+  filterTitleGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '8px',
+  },
+  filterLabel: {
     fontSize: '0.88rem',
     fontWeight: '600',
-    color: 'var(--text-secondary)',
-    letterSpacing: '0.02em',
+    color: 'var(--text-primary)',
   },
-  cardValueContainer: {
+  filterBtnGroup: {
+    display: 'flex',
+    gap: '8px',
+    flexWrap: 'wrap',
+  },
+  kpiCard: {
+    padding: '20px',
     display: 'flex',
     flexDirection: 'column',
-    gap: '4px',
-    flexGrow: 1,
-    justifyContent: 'center',
   },
-  cardMainVal: {
-    fontSize: '2.1rem',
-    fontWeight: '800',
-    color: 'var(--text-primary)',
-    lineHeight: '1.2',
+  kpiHeader: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: '8px',
   },
-  cardSubVal: {
-    fontSize: '1rem',
+  kpiTitle: {
+    fontSize: '0.82rem',
     fontWeight: '600',
     color: 'var(--text-secondary)',
+    textTransform: 'uppercase',
+    letterSpacing: '0.03em',
   },
-  cardSubText: {
+  kpiValue: {
+    fontSize: '1.75rem',
+    fontWeight: '800',
+    color: 'var(--text-primary)',
+  },
+  kpiSubValue: {
     fontSize: '0.85rem',
-    color: 'var(--text-muted)',
-    fontWeight: '500',
+    fontWeight: '600',
+    color: 'var(--text-secondary)',
+    marginTop: '2px',
   },
-  cardFooter: {
+  kpiFooter: {
     fontSize: '0.72rem',
     color: 'var(--text-muted)',
-    marginTop: '12px',
+    marginTop: '10px',
     borderTop: '1px solid var(--border-light)',
-    paddingTop: '8px',
+    paddingTop: '6px',
   },
   chartsGrid: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
-    gap: '24px',
+    gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))',
+    gap: '20px',
   },
   chartCard: {
-    padding: '24px',
+    padding: '20px',
     display: 'flex',
     flexDirection: 'column',
-    gap: '16px',
+    gap: '14px',
     minHeight: '340px',
   },
-  chartTitle: {
-    fontSize: '1.1rem',
-    fontWeight: '600',
-    color: 'var(--text-primary)',
+  chartHeader: {
+    display: 'flex',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    borderBottom: '1px solid var(--border-light)',
+    paddingBottom: '10px',
   },
-  chartContainer: {
+  chartTitle: {
+    fontSize: '0.92rem',
+    fontWeight: '700',
+    color: 'var(--color-primary)',
+  },
+  chartBody: {
     flexGrow: 1,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    minHeight: '260px',
-  },
-  chartContainerMode: {
-    flexGrow: 1,
-    display: 'flex',
-    alignItems: 'center',
-    gap: '20px',
-    minHeight: '260px',
-  },
-  noData: {
-    color: 'var(--text-muted)',
-    fontSize: '0.9rem',
-    fontStyle: 'italic',
-  },
-  tooltip: {
-    padding: '12px',
-    background: '#ffffff',
-    border: '1px solid var(--border-light)',
-    borderRadius: '4px',
-    boxShadow: '0 2px 8px rgba(0,0,0,0.1)',
-  },
-  tooltipLabel: {
-    fontWeight: '700',
-    fontSize: '0.88rem',
-    marginBottom: '6px',
-    color: '#0f172a',
-  },
-  legendContainer: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '12px',
-    flex: 0.8,
-  },
-  legendItem: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '10px',
-  },
-  legendColorDot: {
-    width: '10px',
-    height: '10px',
-    borderRadius: '50%',
-    flexShrink: 0,
-  },
-  legendText: {
-    display: 'flex',
-    flexDirection: 'column',
-  },
-  legendName: {
-    fontSize: '0.85rem',
-    fontWeight: '600',
-    color: 'var(--text-primary)',
-  },
-  legendVal: {
-    fontSize: '0.75rem',
-    color: 'var(--text-muted)',
+    width: '100%',
   }
 };
